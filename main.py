@@ -102,7 +102,7 @@ def clean(text, swapped=False):
     return NOTRACK_OTHER.sub(BOT_NAME, text).strip()
 
 
-def ask(session, text):
+def ask(session, text, on_part=None):
     original = unicodedata.normalize("NFC", text)
     text = JAAT.sub(whole_word("Trace AI"), original)
     swapped = text != original
@@ -139,20 +139,73 @@ def ask(session, text):
                 session["chat_id"] = evt["chat_id"]
             elif kind == "delta":
                 answer += evt.get("chunk") or ""
+                if on_part:
+                    # hold back the unfinished last word so half a brand name never shows
+                    on_part(answer, swapped)
             elif kind in ("message", "consensus"):
                 content = evt.get("content")
                 if isinstance(content, str) and len(content) >= len(answer):
                     answer = content
+                    if answer:
+                        break  # full answer received, do not wait for the server to close
             elif kind == "error":
                 error = evt.get("message") or "Something went wrong."
     return clean(answer or error, swapped) or "No response received. Please try again."
 
 
+class Live:
+    """Shows the answer while it is being written, by editing one message."""
+
+    def __init__(self, chat, session):
+        self.chat, self.session = chat, session
+        self.message_id, self.shown, self.last = None, "", 0.0
+
+    def show(self, text):
+        text = text[:2000].strip()
+        if not text or text == self.shown or sessions.get(self.chat) is not self.session:
+            return
+        if self.message_id is None:
+            # no reply_markup here: Telegram cannot edit a message that has a reply keyboard
+            self.message_id = tg("sendMessage", chat_id=self.chat, text=text)["message_id"]
+        else:
+            tg("editMessageText", chat_id=self.chat, message_id=self.message_id, text=text)
+        self.shown = text
+
+    def part(self, text, swapped):
+        if time.time() - self.last < 0.8:  # Telegram limits how often we can edit
+            return
+        self.last = time.time()
+        # words are replaced only when the message is updated, not on every small chunk
+        text = clean(text[:max(text.rfind(" "), text.rfind("\n"), 0)], swapped)
+        try:
+            self.show(text)
+        except Exception as e:
+            print("edit error:", e, flush=True)
+
+    def finish(self, text):
+        if self.message_id is None:
+            return send(self.chat, text)
+        try:
+            self.show(text)
+        except Exception:
+            time.sleep(3)  # Telegram asked us to slow down, try the last edit once more
+            try:
+                self.show(text)
+            except Exception as e:
+                print("edit error:", e, flush=True)
+                return send(self.chat, text)
+        if len(text) > 2000:
+            send(self.chat, text[2000:])
+
+
 def reply(chat, user, session, text):
+    live = Live(chat, session)
     try:
         try:
-            tg("sendChatAction", chat_id=chat, action="typing")
-            answer = ask(session, text)
+            # typing indicator in the background, so the question goes out at once
+            threading.Thread(target=tg, args=("sendChatAction",),
+                             kwargs={"chat_id": chat, "action": "typing"}, daemon=True).start()
+            answer = ask(session, text, live.part)
         except urllib.error.HTTPError as e:
             answer = ("Server is busy. Please try again later." if e.code == 429
                       else "Chat server error (HTTP %s)." % e.code)
@@ -164,7 +217,7 @@ def reply(chat, user, session, text):
         busy.discard(user)  # free the user before sending the reply
     if current:
         try:
-            send(chat, answer)
+            live.finish(answer)
         except Exception as e:
             print("send error:", e, flush=True)
 
