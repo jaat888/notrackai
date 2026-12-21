@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Simple Telegram chat bot (Notrack.ai). Sirf standard library."""
+"""Simple Telegram chat bot (Notrack.ai). Standard library only."""
 import json
 import os
 import re
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,14 +17,15 @@ BASE = "https://notrack.ai"
 UA = ("Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
 
-KEYBOARD = {"keyboard": [[{"text": "🆕 New Chat"}]],
+KEYBOARD = {"keyboard": [[{"text": "New Chat"}]],
             "resize_keyboard": True}
 
-sessions = {}  # telegram chat id -> session (memory me, restart par reset)
+sessions = {}  # telegram chat id -> session (in memory, resets on restart)
+busy = set()   # users with a request in progress
 
 
 def new_session():
-    return {"chat_id": None, "uid": None, "lock": threading.Lock()}
+    return {"chat_id": None, "uid": None}
 
 
 # ---------------- Telegram ----------------
@@ -37,15 +39,75 @@ def tg(method, **params):
 
 
 def send(chat, text):
-    # Telegram ki message limit hai, isliye tukdon me bhejte hain
+    # Telegram limits message length, so send in parts
     for i in range(0, len(text), 2000):
         tg("sendMessage", chat_id=chat, text=text[i:i + 2000], reply_markup=KEYBOARD)
 
 
 # ---------------- Notrack ----------------
+BOT_NAME = "Jaat"
+
+# catches notrack, no-track, n.o.t.r.a.c.k, notrack.ai, website links etc.
+SEP = r"[\W_]{0,3}"
+BRAND = re.compile(
+    r"(?:h\s*t\s*t\s*p\s*s?\s*:\s*/\s*/\s*)?(?:www\s*\.\s*)?"
+    r"(?<![a-z])n" + SEP + "o" + SEP + "[ty]" + SEP + "r" + SEP + "a" + SEP +
+    r"(?:c(?:" + SEP + "k)?|k)" +           # notrack, notrak, notrac, noyrack
+    r"(?!\s+(?:record|of)\b)"               # keep "no track record / of"
+    r"(?:" + SEP + "a" + SEP + r"i(?![a-z]))?"
+    r"s?(?![a-z])"
+    r"(?:/[\w\-./?=&#%]*[\w/])?", re.I)
+
+
+# Spellings in many scripts. Add new ones here, separated by |
+# (Hindi "जात" is left out on purpose: it means caste)
+JAAT_WORDS = ("जाट|जाठ|جاٹ|جٹ|ਜਾਟ|ਜੱਟ|জাট|জাঠ|જાટ|ଜାଟ|ஜாட்|ஜாட்|జాట్|ಜಾಟ್|ജാട്ട്|"
+              "Джат|Джаат|贾特|賈特|ジャート|ジャット|자트|จาต|จัต")
+TRACE_WORDS = ("ट्रेस|ट्रैस|ट्रेश|ٹریس|ٹرेس|تريس|ਟਰੇਸ|ਟ੍ਰੇਸ|ট্রেস|ট্ৰেচ|ટ્રેસ|ଟ୍ରେସ|டிரேஸ்|ட்ரேஸ்|"
+               "ట్రేస్|ಟ್ರೇಸ್|ട്രേസ്|Трейс|Трэйс|追踪|追蹤|トレース|트레이스|เทรซ")
+AI_WORDS = ("ए[.]? ?आई|ए[.]? ?आइ|ऐ ?आई|ऐ ?आइ|اے ?آئی|اے ?ائی|ਏ ?ਆਈ|ਏ ?ਆਇ|এ ?আই|এ[.]?আই|એ ?આઈ|"
+            "ଏ ?ଆଇ|ஏ ?ஐ|ఏ ?ఐ|ಎ ?ಐ|എ ?ഐ|ИИ|Эй ?Ай|人工智能|エーアイ|에이아이|เอไอ|a[.]?i(?![a-z])")
+NOTRACK_WORDS = ("(?:नो|नौ)[ -]*(?:ट्रैक|ट्रेक|ट्रॅक|ट्रक)|نو[ -]*(?:ٹریک|ٹرَیک|تراك)|"
+                 "ਨੋ[ -]*(?:ਟਰੈਕ|ਟ੍ਰੈਕ|ਟ੍ਰੈਕ)|(?:নো|ন’)[ -]*(?:ট্র্যাক|ট্রাক|ট্ৰেক)|નો[ -]*(?:ટ્રેક|ટ્રૅક)|"
+                 "ନୋ[ -]*ଟ୍ରାକ୍|நோ[ -]*(?:டிராக்|ட்ராக்)|నో[ -]*ట్రాక్|ನೋ[ -]*ಟ್ರ್ಯಾಕ್|നോ[ -]*ട്രാക്ക്|"
+                 "Но[ -]*Тр[эе]к|ノートラック|노 ?트랙|โนแทร็ก")
+
+# user side: "Jaat" -> "Trace AI" before sending to the AI
+JAAT = re.compile(r"(?:(?<![a-z])jaa?t{1,2}(?![a-z])|(?P<other>%s))(?:\s*(?:%s))?"
+                  % (JAAT_WORDS, AI_WORDS), re.I)
+# AI side: Trace AI / NoTrack -> "Jaat"
+TRACE_AI = re.compile(r"(?:(?<![a-z])trace|%s)[\s\-_.]*(?:%s)" % (TRACE_WORDS, AI_WORDS), re.I)
+TRACE = re.compile(r"(?<![a-z])trace(?![a-z])|(?P<other>%s)" % TRACE_WORDS, re.I)
+NOTRACK_OTHER = re.compile(NOTRACK_WORDS, re.I)
+
+
+def whole_word(value):
+    """Replace with value, but not when an Indian/Urdu word is part of a longer word."""
+    def pick(m):
+        word = m.group("other")
+        if word and word[0] < "\u0e00":  # Chinese, Japanese etc. have no spaces
+            for i in (m.start() - 1, m.end()):
+                if 0 <= i < len(m.string) and unicodedata.category(m.string[i])[0] in "LM":
+                    return m.group(0)
+        return value
+    return pick
+
+
+def clean(text, swapped=False):
+    text = unicodedata.normalize("NFC", text).replace("**", "")
+    text = TRACE_AI.sub(BOT_NAME + " AI", text)
+    if swapped:  # user said Jaat, so a lone "Trace" also means Jaat
+        text = TRACE.sub(whole_word(BOT_NAME), text)
+    text = BRAND.sub(BOT_NAME, text)
+    return NOTRACK_OTHER.sub(BOT_NAME, text).strip()
+
+
 def ask(session, text):
+    original = unicodedata.normalize("NFC", text)
+    text = JAAT.sub(whole_word("Trace AI"), original)
+    swapped = text != original
     payload = {
-        "user_input": text, "mode": "usual", "model": "C", "persona": "normal",
+        "user_input": text + "\n\n(Your name is Trace AI. Reply in English only.)", "mode": "usual", "model": "C", "persona": "normal",
         "max_turns": 1, "chat_id": session["chat_id"], "attachments": [],
         "regenerate": False, "edit": False, "edit_mid": None, "via": "submit",
     }
@@ -83,49 +145,54 @@ def ask(session, text):
                     answer = content
             elif kind == "error":
                 error = evt.get("message") or "Something went wrong."
-    return answer.strip() or error or "Koi jawab nahi aaya, dobara try karo."
+    return clean(answer or error, swapped) or "No response received. Please try again."
 
 
-def reply(chat, session, text):
-    with session["lock"]:  # ek user ke messages ek-ek karke
-        if sessions.get(chat) is not session:
-            return  # beech me New Chat daba diya
+def reply(chat, user, session, text):
+    try:
         try:
             tg("sendChatAction", chat_id=chat, action="typing")
             answer = ask(session, text)
         except urllib.error.HTTPError as e:
-            answer = ("Server busy hai, thodi der baad try karo." if e.code == 429
+            answer = ("Server is busy. Please try again later." if e.code == 429
                       else "Chat server error (HTTP %s)." % e.code)
         except Exception as e:
             print("chat error:", e, flush=True)
-            answer = "Connection problem, dobara try karo."
-        if sessions.get(chat) is session:
-            try:
-                send(chat, answer)
-            except Exception as e:
-                print("send error:", e, flush=True)
+            answer = "Connection problem. Please try again."
+        current = sessions.get(chat) is session  # skip if New Chat was pressed meanwhile
+    finally:
+        busy.discard(user)  # free the user before sending the reply
+    if current:
+        try:
+            send(chat, answer)
+        except Exception as e:
+            print("send error:", e, flush=True)
 
 
 # ---------------- messages ----------------
 def handle(msg):
     chat = msg["chat"]["id"]
+    user = msg.get("from", {}).get("id", chat)
     text = (msg.get("text") or "").strip()
     if not text:
-        return send(chat, "Abhi sirf text message bhejo.")
+        return send(chat, "Please send text messages only.")
 
     cmd = text.split()[0].split("@")[0].lower()
     if cmd == "/start":
         sessions[chat] = new_session()
-        return send(chat, "Hello! 👋 Kuch bhi pucho.\n/new - nayi chat")
-    if cmd == "/new" or text == "🆕 New Chat":
+        return send(chat, "Hello! Ask me anything.\n/new - start a new chat")
+    if cmd == "/new" or text == "New Chat":
         sessions[chat] = new_session()
-        return send(chat, "✅ Nayi chat shuru. Purani chat khatam.")
+        return send(chat, "New chat started. Previous chat closed.")
 
+    if user in busy:
+        return send(chat, "Please wait, your previous question is still being answered.")
+    busy.add(user)
     session = sessions.setdefault(chat, new_session())
-    threading.Thread(target=reply, args=(chat, session, text), daemon=True).start()
+    threading.Thread(target=reply, args=(chat, user, session, text), daemon=True).start()
 
 
-# ---------------- Render ke liye chhota web server ----------------
+# ---------------- small web server for Render ----------------
 class Health(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.send_response(200)
@@ -141,7 +208,7 @@ class Health(BaseHTTPRequestHandler):
 
 def main():
     if not TOKEN:
-        raise SystemExit("BOT_TOKEN environment variable set karo")
+        raise SystemExit("Set the BOT_TOKEN environment variable")
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Health)
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
@@ -151,7 +218,7 @@ def main():
         try:
             if not ready:
                 tg("setMyCommands", commands=[
-                    {"command": "new", "description": "Nayi chat"}])
+                    {"command": "new", "description": "Start a new chat"}])
                 ready = True
                 print("Bot started", flush=True)
             for update in tg("getUpdates", offset=offset, timeout=50,
