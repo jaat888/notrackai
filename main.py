@@ -121,12 +121,15 @@ def ask(session, text, on_part=None):
     req = urllib.request.Request(BASE + "/api/dispatch",
                                  data=json.dumps(payload).encode(), headers=headers)
     answer, error = "", ""
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    deadline = time.time() + 300
+    with urllib.request.urlopen(req, timeout=300) as resp:
         for cookie in resp.headers.get_all("Set-Cookie") or []:
             m = re.search(r"(?:^|;\s*)uid=([^;]+)", cookie)
             if m and m.group(1) != "deleted":
                 session["uid"] = m.group(1)
         for line in resp:
+            if time.time() > deadline:
+                break  # 300 seconds is the most one answer may take
             line = line.decode("utf-8", "replace").strip()
             if not line.startswith("data:"):
                 continue
@@ -159,8 +162,6 @@ class Live:
     def __init__(self, chat, session):
         self.chat, self.session = chat, session
         self.message_id, self.shown, self.last = None, "", 0.0
-        self.draft = chat > 0  # Telegram's smooth live typing works in private chats
-        self.draft_id = int(time.time() * 1000) % 2000000000 + 1
         self.worker = None  # sends updates without pausing the reading of the answer
 
     def show(self, text):
@@ -177,7 +178,7 @@ class Live:
     def part(self, text, swapped):
         if self.worker and self.worker.is_alive():
             return  # previous update still going; never make the answer wait for it
-        if time.time() - self.last < (0.3 if self.draft else 0.8):  # Telegram limits how often we can edit
+        if time.time() - self.last < 2:  # update every 2 seconds with all text received so far
             return
         self.last = time.time()
         self.worker = threading.Thread(target=self.push, args=(text, swapped), daemon=True)
@@ -186,16 +187,6 @@ class Live:
     def push(self, text, swapped):
         # words are replaced only when the message is updated, not on every small chunk
         text = clean(text[:max(text.rfind(" "), text.rfind("\n"), 0)], swapped)
-        if self.draft:
-            if not text.strip() or sessions.get(self.chat) is not self.session:
-                return
-            try:
-                tg("sendMessageDraft", chat_id=self.chat, draft_id=self.draft_id,
-                   text=text[:2000])
-                return
-            except Exception as e:
-                print("draft error:", e, flush=True)
-                self.draft = False  # fall back to editing one message
         try:
             self.show(text)
         except Exception as e:
@@ -219,13 +210,23 @@ class Live:
             send(self.chat, text[2000:])
 
 
+def keep_typing(chat, session, done):
+    # Telegram hides "typing..." after about 5 seconds, so send it again and again
+    stop_at = time.time() + 300
+    while not done.is_set() and sessions.get(chat) is session and time.time() < stop_at:
+        try:
+            tg("sendChatAction", chat_id=chat, action="typing")
+        except Exception as e:
+            print("typing error:", e, flush=True)
+        done.wait(3)  # resend early so there is no gap
+
+
 def reply(chat, user, session, text):
     live = Live(chat, session)
+    done = threading.Event()
     try:
         try:
-            # typing indicator in the background, so the question goes out at once
-            threading.Thread(target=tg, args=("sendChatAction",),
-                             kwargs={"chat_id": chat, "action": "typing"}, daemon=True).start()
+            threading.Thread(target=keep_typing, args=(chat, session, done), daemon=True).start()
             answer = ask(session, text, live.part)
         except urllib.error.HTTPError as e:
             answer = ("Server is busy. Please try again later." if e.code == 429
@@ -235,6 +236,7 @@ def reply(chat, user, session, text):
             answer = "Connection problem. Please try again."
         current = sessions.get(chat) is session  # skip if New Chat was pressed meanwhile
     finally:
+        done.set()  # stop the typing indicator
         busy.discard(user)  # free the user before sending the reply
     if current:
         try:
