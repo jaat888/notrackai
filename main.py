@@ -107,7 +107,7 @@ def ask(session, text):
     text = JAAT.sub(whole_word("Trace AI"), original)
     swapped = text != original
     payload = {
-        "user_input": text + "\n\n(Your name is Trace AI. Reply in English only.)", "mode": "usual", "model": "C", "persona": "normal",
+        "user_input": text, "mode": "usual", "model": "C", "persona": "normal",
         "max_turns": 1, "chat_id": session["chat_id"], "attachments": [],
         "regenerate": False, "edit": False, "edit_mid": None, "via": "submit",
     }
