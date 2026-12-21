@@ -159,6 +159,8 @@ class Live:
     def __init__(self, chat, session):
         self.chat, self.session = chat, session
         self.message_id, self.shown, self.last = None, "", 0.0
+        self.draft = chat > 0  # Telegram's smooth live typing works in private chats
+        self.draft_id = int(time.time() * 1000) % 2000000000 + 1
 
     def show(self, text):
         text = text[:2000].strip()
@@ -172,11 +174,21 @@ class Live:
         self.shown = text
 
     def part(self, text, swapped):
-        if time.time() - self.last < 0.8:  # Telegram limits how often we can edit
+        if time.time() - self.last < (0.3 if self.draft else 0.8):  # Telegram limits how often we can edit
             return
         self.last = time.time()
         # words are replaced only when the message is updated, not on every small chunk
         text = clean(text[:max(text.rfind(" "), text.rfind("\n"), 0)], swapped)
+        if self.draft:
+            if not text.strip() or sessions.get(self.chat) is not self.session:
+                return
+            try:
+                tg("sendMessageDraft", chat_id=self.chat, draft_id=self.draft_id,
+                   text=text[:2000])
+                return
+            except Exception as e:
+                print("draft error:", e, flush=True)
+                self.draft = False  # fall back to editing one message
         try:
             self.show(text)
         except Exception as e:
