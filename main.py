@@ -161,6 +161,7 @@ class Live:
         self.message_id, self.shown, self.last = None, "", 0.0
         self.draft = chat > 0  # Telegram's smooth live typing works in private chats
         self.draft_id = int(time.time() * 1000) % 2000000000 + 1
+        self.worker = None  # sends updates without pausing the reading of the answer
 
     def show(self, text):
         text = text[:2000].strip()
@@ -174,9 +175,15 @@ class Live:
         self.shown = text
 
     def part(self, text, swapped):
+        if self.worker and self.worker.is_alive():
+            return  # previous update still going; never make the answer wait for it
         if time.time() - self.last < (0.3 if self.draft else 0.8):  # Telegram limits how often we can edit
             return
         self.last = time.time()
+        self.worker = threading.Thread(target=self.push, args=(text, swapped), daemon=True)
+        self.worker.start()
+
+    def push(self, text, swapped):
         # words are replaced only when the message is updated, not on every small chunk
         text = clean(text[:max(text.rfind(" "), text.rfind("\n"), 0)], swapped)
         if self.draft:
@@ -195,6 +202,8 @@ class Live:
             print("edit error:", e, flush=True)
 
     def finish(self, text):
+        if self.worker:
+            self.worker.join()  # so an old update cannot arrive after the final answer
         if self.message_id is None:
             return send(self.chat, text)
         try:
